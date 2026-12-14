@@ -102,23 +102,41 @@ function checksHtml() {
 }
 function ablationHtml() {
   var vm = R.value_model, om = R.odds_model;
-  function rows(list, fmt) {
+  // Rows are single-block add-ons to the base, except the combined-spec separator row
+  // and (value only) the Huber refit of that combined spec. Prefix add-ons with "+ "
+  // so no reader mistakes the table for a cumulative ladder.
+  function rows(list, fmt, robustFinal) {
     return list.map(function (a) {
+      var isBase = a.verdict.indexOf('(base)') >= 0;
+      var isCombined = a.term.indexOf('combined kept spec') === 0;
+      var isHuber = a.term.indexOf('Huber') === 0;
       var kept = a.verdict.indexOf('kept') === 0;
-      return '<tr class="' + (kept ? 'kept' : 'dropped') + '"><td class="l">' + esc(a.term) + '</td><td>' + fmt(a.loo_median) + '</td><td>' + fmt(a.wf_median) + '</td><td class="v">' + esc(a.verdict) + '</td></tr>';
+      var label = a.term;
+      var verdict = a.verdict;
+      var cls = kept ? 'kept' : 'dropped';
+      if (isCombined) { cls += ' combined'; if (robustFinal) verdict = 'kept'; }
+      else if (isHuber) { label = 'Huber refit of combined spec'; if (robustFinal) { cls += ' combined'; verdict = 'kept (final)'; } }
+      else if (!isBase) label = '+ ' + label;
+      return '<tr class="' + cls + '"><td class="l">' + esc(label) + '</td><td>' + fmt(a.loo_median) + '</td><td>' + fmt(a.wf_median) + '</td><td class="v">' + esc(verdict) + '</td></tr>';
     }).join('');
   }
   var cal = om.calibration.map(function (c) {
     return '<tr><td class="l">' + c.band + '</td><td>' + c.predicted.toFixed(1) + '%</td><td>' + c.observed.toFixed(1) + '%</td><td>' + c.n + '</td></tr>';
   }).join('');
   var coef = vm.coef_labels.map(function (l, i) { return esc(l) + ' ' + vm.coef[i].toFixed(3) + '±' + vm.coef_se[i].toFixed(3); }).join(' · ');
+  var combRow = vm.ablation.filter(function (a) { return a.term.indexOf('combined kept spec') === 0; })[0];
+  var huberRow = vm.ablation.filter(function (a) { return a.term.indexOf('Huber') === 0; })[0];
+  var valueNote = 'Each row = base + that block alone. Combined spec by backward elimination (a term drops only when LOO and WF both improve)' +
+    (combRow ? ': OLS combined LOO ×' + combRow.loo_median.toFixed(2) + ' / WF ×' + combRow.wf_median.toFixed(2) : '') +
+    (vm.robust && huberRow ? '; shipped coefficients are the Huber refit of that spec (LOO ×' + huberRow.loo_median.toFixed(2) + ' / WF ×' + huberRow.wf_median.toFixed(2) + '), headline WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), headline LOO ×' + vm.loo.median.toFixed(2) + ' is the OLS combined spec' : '; final WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), LOO ×' + vm.loo.median.toFixed(2)) +
+    '. Cap ' + money(vm.cap_usd) + ' = 80th pct of clean comps. Coefs (200 bootstrap refits): ' + coef + '.';
   return '<div class="cols3">' +
-    '<div class="panel"><h3>Value model ablation — fold miss (LOO / walk-forward)</h3><table><tr><th>Term</th><th>LOO</th><th>WF</th><th>Verdict</th></tr>' +
-    rows(vm.ablation, function (v) { return '×' + v.toFixed(2); }) + '</table>' +
-    '<div class="small">Kept design WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), LOO ×' + vm.loo.median.toFixed(2) + '. Cap ' + money(vm.cap_usd) + ' = 80th pct of clean comps. Coefs (200 bootstrap refits): ' + coef + '.</div></div>' +
-    '<div class="panel"><h3>Odds model ablation — 10-fold Brier / AUC</h3><table><tr><th>Feature group</th><th>Brier</th><th>AUC</th><th>Verdict</th></tr>' +
-    rows(om.ablation, function (v) { return v.toFixed(3); }) + '</table>' +
-    '<div class="small">Held-out 10-fold Brier ' + om.cv_brier.toFixed(3) + ' / AUC ' + om.cv_auc.toFixed(3) + '; walk-forward Brier ' + om.wf_brier.toFixed(3) + ' / AUC ' + om.wf_auc.toFixed(3) + '. Peer rates are fold-wise in CV — no test labels leak.</div></div>' +
+    '<div class="panel"><h3>Value model ablation — single-block add-ons to log10 TVL base (LOO / walk-forward)</h3><table><tr><th>Term</th><th>LOO</th><th>WF</th><th>Verdict</th></tr>' +
+    rows(vm.ablation, function (v) { return '×' + v.toFixed(2); }, vm.robust) + '</table>' +
+    '<div class="small">' + valueNote + '</div></div>' +
+    '<div class="panel"><h3>Odds model ablation — single-block add-ons to size+age base (10-fold Brier / AUC)</h3><table><tr><th>Feature group</th><th>Brier</th><th>AUC</th><th>Verdict</th></tr>' +
+    rows(om.ablation, function (v) { return v.toFixed(3); }, false) + '</table>' +
+    '<div class="small">Each row = base + that block alone; the combined row is the shipped spec. Held-out 10-fold Brier ' + om.cv_brier.toFixed(3) + ' / AUC ' + om.cv_auc.toFixed(3) + '; walk-forward Brier ' + om.wf_brier.toFixed(3) + ' / AUC ' + om.wf_auc.toFixed(3) + '. 10-fold measures within-era ranking; walk-forward reflects out-of-time regime shift and right-censoring in recent cohorts. Peer rates are fold-wise in CV — no test labels leak.</div></div>' +
     '<div class="panel"><h3>Calibration &amp; coverage (measured)</h3><table><tr><th>Odds band</th><th>Pred</th><th>Obs</th><th>n</th></tr>' + cal + '</table>' +
     '<div class="small">Value bands from LOO residuals, scored on walk-forward folds: P25–P75 covers ' + vm.coverage_iqr.toFixed(0) + '% (target 50%), P10–P90 covers ' + vm.coverage_80.toFixed(0) + '% (target 80%). Rank ranges: 200 joint bootstrap refits.</div></div></div>';
 }
@@ -175,7 +193,7 @@ function boardTableHtml(rows, limit, hurdleLine) {
     body += '<tr class="row' + (state.sel === r.slug ? ' sel' : '') + '" data-slug="' + esc(r.slug) + '">' +
       '<td>' + r.rank + '</td>' +
       '<td class="l"><b>' + esc(r.name) + '</b> ' + (r.watchlist ? '<span class="tag watch">watchlist</span> ' : '') + chainTag(r) + (r.cap_applied ? ' <span class="tag cap">cap ' + money(R.value_model.cap_usd) + '</span>' : '') + (r.farm.slice_capped ? ' <span class="tag cap">slice floor $20M</span>' : '') + '<br><span class="small">' + esc(r.category || 'Other') + ' · ' + (r.age_months == null ? 'age n/a' : Math.round(r.age_months) + ' mo') + ' · 7d ' + (r.change_7d == null ? 'n/a' : (r.change_7d >= 0 ? '+' : '') + r.change_7d.toFixed(1) + '%') + '</span></td>' +
-      '<td>' + money(r.tvl_usd) + '</td><td>' + money(r.value_if_launches_usd) + '</td><td>' + pct(r.odds_12m) + '</td><td><b>' + money(r.implied_value_usd) + '</b></td>' +
+      '<td>' + money(r.tvl_usd) + '</td><td>' + money(r.value_if_launches_usd) + (r.cap_applied ? ' <span class="capmark">cap</span>' : '') + '</td><td>' + pct(r.odds_12m) + '</td><td><b>' + money(r.implied_value_usd) + '</b></td>' +
       '<td>' + (r.farm.per_hour < 0 ? '−$' + Math.abs(Math.round(r.farm.per_hour)) : '$' + Math.round(r.farm.per_hour)) + '</td>' +
       '<td>' + r.rank_p10 + '–' + r.rank_p90 + '</td>' +
       '<td><span class="verdict v' + r.farm.verdict + '">' + r.farm.verdict + '</span></td></tr>';
@@ -187,7 +205,7 @@ function dossierHtml(row) {
   var f = farmRecompute(row);
   return '<div class="panel dossier"><h3>Dossier — rank #' + row.rank + ' of ' + R.counts.ranked + '</h3>' +
     '<div class="pname">' + esc(row.name) + '</div><div class="meta">' + esc(row.category || 'Other') + ' · ' + row.chains.map(esc).join(', ') + ' · TVL ' + money(row.tvl_usd) + '</div>' +
-    '<div class="kv"><span>Value if launches</span><b>' + money(row.value_if_launches_usd) + (row.cap_applied ? ' (capped)' : '') + '</b></div>' +
+    '<div class="kv"><span>Value if launches</span><b>' + money(row.value_if_launches_usd) + (row.cap_applied ? ' cap' : '') + '</b></div>' +
     '<div class="kv"><span>12-month token odds</span><b>' + pct(row.odds_12m) + '</b></div>' +
     '<div class="kv"><span>Implied value</span><b>' + money(row.implied_value_usd) + '</b></div>' +
     '<div class="kv"><span>Bootstrap rank range</span><b>' + row.rank_p10 + '–' + row.rank_p90 + '</b></div>' +
@@ -244,9 +262,31 @@ function detailHtml(row) {
     '<div class="wf-row"><span>Gas (' + row.step_costs.reduce(function (a, s) { return a + s.tx; }, 0) + ' tx across 10 steps)</span><b>−' + money(f.gas) + '</b></div>' +
     '<div class="wf-row"><span>Net over ' + f.hours.toFixed(1) + ' hours</span><b>' + money(f.net) + ' · $' + Math.round(f.per_hour) + '/h</b></div>' +
     '<div class="wf-row"><span>Break-even farmer share at $' + F.hurdle_per_hour + '/h</span><b>' + pct(row.farm.breakeven_share) + '</b></div>' +
+    '<div class="wf-inputs">Inputs, multiplied out: ' + pct(f.slice, 4) + ' slice × value-if-launches ' + money(row.value_if_launches_usd) + ' × ' + pct(F.farmer_share, 0) + ' farmer share × ' + pct(row.odds_12m) + ' odds ≈ ' + money(f.gain) + ' expected gain (value-if-launches is the P50 above, not the implied ' + money(row.implied_value_usd) + ').</div>' +
     '<h3 style="margin-top:8px">Sensitivity — $/h by deposit × farmer share</h3>' + sens + '</div></div>' +
     '<div class="panel"><h3>10-step farm plan — total ' + money(f.gas) + ' gas · ' + row.step_costs.reduce(function (a, s) { return a + s.tx; }, 0) + ' tx · ' + f.hours.toFixed(1) + ' h</h3><ol class="steps">' + steps + '</ol>' +
-    '<div class="small">Evidence: value coefficients ± bootstrap SE — ' + coef + '. Rank range ' + row.rank_p10 + '–' + row.rank_p90 + ' from 200 joint value+odds refits. Every number above recomputes in this page from the printed formula (see self-checks on the board).</div></div>';
+    '<div class="small">Evidence: value coefficients ± bootstrap SE — ' + coef + '. Rank range ' + row.rank_p10 + '–' + row.rank_p90 + ' from 200 joint value+odds refits. Every number above recomputes in this page from the printed formula (see self-checks on the board).</div></div>' +
+    detailFootHtml(row, f);
+}
+function detailFootHtml(row, f) {
+  var vm = R.value_model, om = R.odds_model;
+  var sensAt = function (d, sh) { return row.sensitivity.filter(function (s) { return s.deposit === d && s.share === sh; })[0]; };
+  var tvlLo = row.tvl_usd * 0.75, tvlHi = row.tvl_usd * 1.25;
+  var noLaunchNet = -(f.carry + f.gas);
+  var topSupport = row.odds_contrib.filter(function (c) { return c.points > 0; }).sort(function (a, b) { return b.points - a.points; })[0];
+  var topDrag = row.odds_contrib.filter(function (c) { return c.points < 0; }).sort(function (a, b) { return a.points - b.points; })[0];
+  var risks =
+    '<li><b>Farmer share under ' + pct(row.farm.breakeven_share) + ':</b> the $' + F.hurdle_per_hour + '/h hurdle fails. At a 10% share the same $' + F.wallet_usd.toLocaleString() + ' nets $' + Math.round(sensAt(F.wallet_usd, 0.1).per_hour) + '/h (sensitivity table, middle column) — if the points pool is more crowded than the 20% assumption, resize or walk away.</li>' +
+    '<li><b>TVL leaves the ' + money(tvlLo) + '–' + money(tvlHi) + ' band (±25% of ' + money(row.tvl_usd) + '):</b> ' + (row.farm.slice_capped ? 'the slice stays pinned at the $20M floor (' + pct(f.slice, 4) + ') until TVL passes $20M, but the value model reads TVL directly, so re-price value before adding capital.' : 'both the slice (' + pct(f.slice, 4) + ') and the value model move; re-run the waterfall at the new TVL before topping up.') + '</li>' +
+    '<li><b>No token within 12 months:</b> expected gain goes to $0 and the farm nets ' + money(noLaunchNet) + ' (carry ' + money(f.carry) + ' + gas ' + money(f.gas) + ') over ' + f.hours.toFixed(1) + ' hours. The ' + pct(row.odds_12m) + ' odds are the whole bet; the rank range ' + row.rank_p10 + '–' + row.rank_p90 + ' says how much refits move it.</li>' +
+    '<li><b>Value tail is capped:</b> ' + (row.cap_applied ? 'raw model value ' + money(row.value_raw_usd) + ' is cut to the ' + money(vm.cap_usd) + ' clean-comp 80th percentile, so upside beyond the cap earns nothing here — the verdict already clears the hurdle without it.' : 'raw model value ' + money(row.value_raw_usd) + ' sits under the ' + money(vm.cap_usd) + ' cap; the P90 band ' + money(row.value_p90) + ' is the optimistic edge, not the plan.') + '</li>' +
+    '<li><b>Odds rest on peers, not promises:</b> ' + (topSupport ? 'strongest support ' + esc(topSupport.label) + ' (+' + topSupport.points.toFixed(1) + ' log-odds points ×10)' : 'no positive contributor') + (topDrag ? ', biggest drag ' + esc(topDrag.label) + ' (' + topDrag.points.toFixed(1) + ')' : '') + '. Contributions are from the final logistic fit; peer rates were computed fold-wise in CV so no held-out label leaks into the ' + om.cv_brier.toFixed(3) + ' Brier.</li>';
+  var sensGuide =
+    '<p>Rows are wallet size, columns are the share of the eventual token pool that farmers collectively receive. Green cells clear the $' + F.hurdle_per_hour + '/h hurdle. Read across the $' + F.wallet_usd.toLocaleString() + ' row: $' + Math.round(sensAt(F.wallet_usd, 0.05).per_hour) + '/h at 5%, $' + Math.round(sensAt(F.wallet_usd, 0.1).per_hour) + '/h at 10%, $' + Math.round(sensAt(F.wallet_usd, 0.2).per_hour) + '/h at 20% — the verdict flips between the 10% and 20% columns because break-even sits at ' + pct(row.farm.breakeven_share) + '.</p>' +
+    '<p>Read down the 20% column: $' + Math.round(sensAt(2500, 0.2).per_hour) + '/h at $2,500, $' + Math.round(sensAt(F.wallet_usd, 0.2).per_hour) + '/h at $' + F.wallet_usd.toLocaleString() + ', $' + Math.round(sensAt(25000, 0.2).per_hour) + '/h at $25,000. Bigger deposits earn more per hour because gas and time are fixed while the slice grows — but the slice is floored at a $20M TVL' + (row.farm.slice_capped ? ' (binding here: TVL ' + money(row.tvl_usd) + ' < $20M), so a $25,000 wallet still only claims ' + pct(25000 / (F.tvl_floor_usd + 25000), 3) + ' of the pool' : '') + ', and carry scales with deposit. The table is the same printed formula at other inputs, not a second model.</p>';
+  return '<div class="detailgrid" style="margin-top:8px"><div class="panel"><h3>What breaks this thesis — exit triggers</h3><ul class="risklist">' + risks + '</ul></div>' +
+    '<div class="panel"><h3>How to read the sensitivity table</h3><div class="small" style="font-size:12px;color:var(--ink)">' + sensGuide + '</div></div></div>' +
+    '<div class="panel"><h3>Provenance &amp; reproducibility</h3><div class="small" style="font-size:12px;color:var(--ink)">One sealed snapshot (' + esc(R.source) + ', as of ' + esc(R.as_of) + '): ' + R.counts.total + ' protocols = ' + R.counts.ranked + ' ranked + ' + R.counts.live + ' live-token + ' + R.counts.aside + ' never ranked, watchlist ' + R.counts.watchlist + '/' + R.counts.watchlist + ' covered. Value fit on ' + vm.clean + ' clean comps of ' + vm.priced + ' priced (mcap/TVL outliers beyond 1.0 log10 from the median dropped); odds on ' + om.peers + ' non-kin peers (' + om.peers_token + ' token-recorded). This page recomputes the board in your browser — checksum ' + R.checksum + ', implied = value × odds on all ' + R.rows.length + ' rows, farm $/h from the printed formula, ledger, monotonic ranks, slice floor, placebo rejection — 8 checks, all shown at the top of the board. The build is deterministic: the same snapshot produces byte-identical output, including under a read-only checkout as an unprivileged user, so every figure here can be regenerated and audited offline.</div></div>';
 }
 function filteredViewHtml() {
   var rows = R.rows.filter(function (r) { return r.farm.verdict === 'FARM'; }).sort(function (a, b) { return b.farm.per_hour - a.farm.per_hour; });

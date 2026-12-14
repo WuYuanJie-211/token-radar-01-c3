@@ -297,10 +297,19 @@ function valueLoo(comps: SnapshotProtocol[], asOf: string, terms: ValueTerm[], b
   return { miss: foldMiss(errs), residuals };
 }
 
-function valueWalkForward(comps: SnapshotProtocol[], asOf: string, terms: ValueTerm[], bigCats: string[], robust = false): { miss: FoldMiss; residuals: number[] } {
+export interface WfFold {
+  from: string; // first test listed_at (YYYY-MM-DD)
+  to: string; // last test listed_at
+  n: number;
+  median: number; // value: median miss x; odds: AUC (brier in brier)
+  brier?: number; // odds only
+}
+
+function valueWalkForward(comps: SnapshotProtocol[], asOf: string, terms: ValueTerm[], bigCats: string[], robust = false): { miss: FoldMiss; residuals: number[]; folds: WfFold[] } {
   const sorted = comps.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
   const errs: number[] = [];
   const residuals: number[] = [];
+  const folds: WfFold[] = [];
   for (let f = 0; f < 4; f++) {
     const cut = Math.floor(sorted.length * (0.4 + 0.15 * f));
     const train = sorted.slice(0, cut);
@@ -310,13 +319,17 @@ function valueWalkForward(comps: SnapshotProtocol[], asOf: string, terms: ValueT
     const X = train.map((p) => valueFeatures(p, asOf, stats, terms, bigCats));
     const y = train.map((p) => Math.log10(p.mcap_usd!));
     const w = robust ? huber(X, y) : ols(X, y);
+    const foldErrs: number[] = [];
     for (const p of test) {
       const res = Math.log10(p.mcap_usd!) - dot(w, valueFeatures(p, asOf, stats, terms, bigCats));
       residuals.push(res);
       errs.push(Math.abs(res));
+      foldErrs.push(Math.abs(res));
     }
+    // Per-fold record of the same computation (presentation series; no refit change).
+    folds.push({ from: test[0]!.listed_at!, to: test[test.length - 1]!.listed_at!, n: test.length, median: foldMiss(foldErrs).median });
   }
-  return { miss: foldMiss(errs), residuals };
+  return { miss: foldMiss(errs), residuals, folds };
 }
 
 export interface AblationRow {
@@ -339,6 +352,7 @@ export interface ValueModel {
   placebo_best_gain: number;
   loo: FoldMiss;
   wf: FoldMiss;
+  wf_folds: WfFold[];
   coverage_iqr: number;
   coverage_80: number;
   resid_q: { p10: number; p25: number; p75: number; p90: number };
@@ -484,6 +498,7 @@ function fitValueModel(snapshot: Snapshot): { model: ValueModel; comps: Snapshot
       placebo_best_gain: r2(noiseGains[noiseGains.length - 1]!),
       loo: keptLoo.miss,
       wf: wfRun.miss,
+      wf_folds: wfRun.folds,
       coverage_iqr: r2((100 * inIqr) / Math.max(1, wfRun.residuals.length)),
       coverage_80: r2((100 * in80) / Math.max(1, wfRun.residuals.length)),
       resid_q: residQ,
@@ -619,10 +634,11 @@ function oddsCrossVal(peers: SnapshotProtocol[], asOf: string, groups: OddsGroup
   return { brier: r4(brierOf(scores, y)), auc: r4(aucOf(scores, y)), scores };
 }
 
-function oddsWalkForward(peers: SnapshotProtocol[], asOf: string, groups: OddsGroup[]): { brier: number; auc: number; n: number } {
+function oddsWalkForward(peers: SnapshotProtocol[], asOf: string, groups: OddsGroup[]): { brier: number; auc: number; n: number; folds: WfFold[] } {
   const sorted = peers.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
   const scores: number[] = [];
   const y: number[] = [];
+  const folds: WfFold[] = [];
   for (let f = 0; f < 4; f++) {
     const cut = Math.floor(sorted.length * (0.4 + 0.15 * f));
     const train = sorted.slice(0, cut);
@@ -630,12 +646,20 @@ function oddsWalkForward(peers: SnapshotProtocol[], asOf: string, groups: OddsGr
     if (test.length < 5 || train.length < 20) continue;
     const idx = buildPeerIndex(train, asOf);
     const w = logitFit(train.map((p) => oddsFeatures(p, asOf, idx, groups)), train.map((p) => (recordsNoToken(p) ? 0 : 1)));
+    const foldScores: number[] = [];
+    const foldY: number[] = [];
     for (const p of test) {
-      scores.push(sigmoid(dot(w, oddsFeatures(p, asOf, idx, groups))));
-      y.push(recordsNoToken(p) ? 0 : 1);
+      const s = sigmoid(dot(w, oddsFeatures(p, asOf, idx, groups)));
+      const yy = recordsNoToken(p) ? 0 : 1;
+      scores.push(s);
+      y.push(yy);
+      foldScores.push(s);
+      foldY.push(yy);
     }
+    // Per-fold record of the same computation (presentation series; no refit change).
+    folds.push({ from: test[0]!.listed_at!, to: test[test.length - 1]!.listed_at!, n: test.length, median: r4(aucOf(foldScores, foldY)), brier: r4(brierOf(foldScores, foldY)) });
   }
-  return { brier: r4(brierOf(scores, y)), auc: r4(aucOf(scores, y)), n: y.length };
+  return { brier: r4(brierOf(scores, y)), auc: r4(aucOf(scores, y)), n: y.length, folds };
 }
 
 export interface OddsModel {
@@ -647,6 +671,7 @@ export interface OddsModel {
   cv_auc: number;
   wf_brier: number;
   wf_auc: number;
+  wf_folds: WfFold[];
   ablation: AblationRow[];
   calibration: { band: string; predicted: number; observed: number; n: number }[];
 }
@@ -755,6 +780,7 @@ function fitOddsModel(snapshot: Snapshot): { model: OddsModel; peers: SnapshotPr
       cv_auc: full.auc,
       wf_brier: wf.brier,
       wf_auc: wf.auc,
+      wf_folds: wf.folds,
       ablation,
       calibration,
     },

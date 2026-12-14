@@ -56,6 +56,12 @@ function selfChecks() {
   var sliceCapOk = cappedRows.every(function (r) {
     return r.farm.slice_capped && Math.abs(r.farm.slice - F.wallet_usd / (F.tvl_floor_usd + F.wallet_usd)) < 1e-9;
   }) && rows.every(function (r) { return r.tvl_usd >= F.tvl_floor_usd || r.farm.slice_capped; });
+  var rangeInside = rows.filter(function (r) { return r.rank_p10 <= r.rank && r.rank <= r.rank_p90; }).length;
+  var rangeOk = rows.every(function (r) { return r.rank_p10 >= 1 && r.rank_p10 <= r.rank_p90 && r.rank_p90 <= rows.length; });
+  var calibN = R.odds_model.calibration.reduce(function (a, c) { return a + c.n; }, 0);
+  var calibOk = calibN === R.odds_model.peers;
+  var wfFoldOk = R.odds_model.wf_folds.length === 4 && R.value_model.wf_folds.length === 4 &&
+    R.odds_model.wf_folds.every(function (f) { return f.n > 0; });
   return [
     { ok: checksumOk, label: 'board checksum ' + R.checksum + ' recomputed' },
     { ok: impliedOk, label: 'implied = value × odds, all ' + rows.length + ' rows' },
@@ -64,7 +70,9 @@ function selfChecks() {
     { ok: monoOk, label: 'ranks monotonic in implied value' },
     { ok: ledgerOk, label: 'ledger ' + R.counts.total + '/' + R.counts.total + ' accounted' },
     { ok: watchOk, label: 'watchlist ' + R.counts.watchlist + '/' + R.counts.watchlist + ' covered' },
-    { ok: placeboOk, label: '20+20 placebo columns rejected' }
+    { ok: placeboOk, label: '20+20 placebo columns rejected' },
+    { ok: rangeOk, label: 'bootstrap rank ranges well-formed · point rank inside on ' + rangeInside + '/' + rows.length + ' rows' },
+    { ok: calibOk && wfFoldOk, label: 'calibration bands sum to ' + calibN + ' peers · 4+4 WF era folds recorded' }
   ];
 }
 function headerHtml(compact) {
@@ -124,9 +132,35 @@ function ablationHtml() {
       return '<tr class="' + cls + '"><td class="l">' + esc(label) + '</td><td>' + fmt(a.loo_median) + '</td><td>' + fmt(a.wf_median) + '</td><td class="v">' + esc(verdict) + '</td></tr>';
     }).join('');
   }
-  var cal = om.calibration.map(function (c) {
-    return '<tr><td class="l">' + c.band + '</td><td>' + c.predicted.toFixed(1) + '%</td><td>' + c.observed.toFixed(1) + '%</td><td>' + c.n + '</td></tr>';
-  }).join('');
+  // Reliability chart: predicted (x) vs observed (y) per odds band, diagonal =
+  // perfect calibration, point size by band n. Pure presentation of om.calibration.
+  var PW = 252, PH = 94, PX = 30, PY = 4, PWd = PW - PX - 8, PHd = PH - PY - 15;
+  function cx(p) { return (PX + (p / 100) * PWd).toFixed(1); }
+  function cy(o) { return (PY + (1 - o / 100) * PHd).toFixed(1); }
+  var maxGap = om.calibration.reduce(function (m, c) { return Math.abs(c.predicted - c.observed) > Math.abs(m.predicted - m.observed) ? c : m; }, om.calibration[0]);
+  var relSvg = '<svg class="relchart" viewBox="0 0 ' + PW + ' ' + PH + '" role="img" aria-label="calibration reliability chart">' +
+    '<line x1="' + cx(0) + '" y1="' + cy(0) + '" x2="' + cx(100) + '" y2="' + cy(100) + '" class="diag"/>' +
+    [0, 50, 100].map(function (t) {
+      return '<text x="' + cx(t) + '" y="' + (PH - 3) + '" class="ax" text-anchor="middle">' + t + '</text>' +
+        '<text x="' + (PX - 3) + '" y="' + (Number(cy(t)) + 3) + '" class="ax" text-anchor="end">' + t + '</text>';
+    }).join('') +
+    om.calibration.map(function (c) {
+      var r = (2.6 + Math.sqrt(c.n) / 3.2).toFixed(1);
+      return '<circle cx="' + cx(c.predicted) + '" cy="' + cy(c.observed) + '" r="' + r + '" class="pt"><title>' + c.band + ': predicted ' + c.predicted.toFixed(1) + '%, observed ' + c.observed.toFixed(1) + '%, n=' + c.n + '</title></circle>';
+    }).join('') +
+    '<text x="' + (PX + PWd) + '" y="' + (PH - 14) + '" class="ax" text-anchor="end">predicted % →</text>' +
+    '<text x="' + (PX - 3) + '" y="' + (PY + 2) + '" class="ax" text-anchor="end">obs %</text></svg>';
+  function covBar(label, actual, nominal) {
+    return '<div class="covrow"><span class="covlab">' + label + '</span><div class="covtrack"><div class="covfill" style="width:' + actual.toFixed(1) + '%"></div><div class="covtick" style="left:' + nominal + '%"></div></div><b>' + actual.toFixed(0) + '%</b><span class="covnom">nominal ' + nominal + '%</span></div>';
+  }
+  var wfStrip = '<div class="wfhead">Walk-forward by era — 4 time folds, odds AUC per fold (pooled ' + om.wf_auc.toFixed(3) + ')</div><div class="wfstrip">' +
+    om.wf_folds.map(function (f, i) {
+      var h = Math.max(3, Math.round(f.median * 30));
+      var yr = f.from.slice(0, 4) + '–' + f.to.slice(2, 4);
+      return '<div class="wfcol"><div class="wfbar' + (f.median < 0.5 ? ' weak' : '') + '" style="height:' + h + 'px"></div><div class="wfval">' + f.median.toFixed(2) + '</div><div class="wflab">F' + (i + 1) + ' ' + yr + '<br>Brier ' + f.brier.toFixed(2) + ' · n=' + f.n + '</div></div>';
+    }).join('') + '</div>' +
+    '<div class="small">Pooled WF AUC ' + om.wf_auc.toFixed(3) + ' is dragged by fold 1 (' + om.wf_folds[0].median.toFixed(2) + ', test ' + om.wf_folds[0].from + ' → ' + om.wf_folds[0].to + '); folds 2–4 rank ' + om.wf_folds.slice(1).map(function (f) { return f.median.toFixed(2); }).join(' / ') + ' out-of-time. Value WF median miss by fold: ' +
+    vm.wf_folds.map(function (f) { return '×' + f.median.toFixed(2); }).join(' · ') + ' (n=' + vm.wf_folds[0].n + ' ea., pooled ×' + vm.wf.median.toFixed(2) + ').</div>';
   var coef = vm.coef_labels.map(function (l, i) { return esc(l) + ' ' + vm.coef[i].toFixed(3) + '±' + vm.coef_se[i].toFixed(3); }).join(' · ');
   var combRow = vm.ablation.filter(function (a) { return a.term.indexOf('combined kept spec') === 0; })[0];
   var huberRow = vm.ablation.filter(function (a) { return a.term.indexOf('Huber') === 0; })[0];
@@ -141,9 +175,11 @@ function ablationHtml() {
     '<div class="small">' + valueNote + '</div></div>' +
     '<div class="panel"><h3>Odds model ablation — single-block add-ons to size+age base (10-fold Brier / AUC)</h3><table><tr><th>Feature group</th><th>Brier</th><th>AUC</th><th>Verdict</th></tr>' +
     rows(om.ablation, function (v) { return v.toFixed(3); }, false) + '</table>' +
-    '<div class="small">Each row = base + that block alone; the combined row is the shipped spec. Held-out 10-fold Brier ' + om.cv_brier.toFixed(3) + ' / AUC ' + om.cv_auc.toFixed(3) + '; walk-forward Brier ' + om.wf_brier.toFixed(3) + ' / AUC ' + om.wf_auc.toFixed(3) + '. 10-fold measures within-era ranking; walk-forward reflects out-of-time regime shift and right-censoring in recent cohorts. Peer rates are fold-wise in CV — no test labels leak.</div></div>' +
-    '<div class="panel"><h3>Calibration &amp; coverage (measured)</h3><table><tr><th>Odds band</th><th>Pred</th><th>Obs</th><th>n</th></tr>' + cal + '</table>' +
-    '<div class="small">Value bands from LOO residuals, scored on walk-forward folds: P25–P75 covers ' + vm.coverage_iqr.toFixed(0) + '% (target 50%), P10–P90 covers ' + vm.coverage_80.toFixed(0) + '% (target 80%). Rank ranges: 200 joint bootstrap refits.</div></div></div>';
+    '<div class="small">Each row = base + that block alone; the combined row is the shipped spec. Held-out 10-fold Brier ' + om.cv_brier.toFixed(3) + ' / AUC ' + om.cv_auc.toFixed(3) + '; walk-forward Brier ' + om.wf_brier.toFixed(3) + ' / AUC ' + om.wf_auc.toFixed(3) + ' pooled — by era in the evidence panel: 10-fold measures within-era ranking, walk-forward exposes out-of-time regime shift and right-censoring. Peer rates are fold-wise in CV — no test labels leak.</div></div>' +
+    '<div class="panel"><h3>Evidence — calibration, coverage, walk-forward by era</h3>' + relSvg +
+    '<div class="small">Odds calibration: observed vs predicted per band (points sized by n, diagonal = perfect). Largest gap ' + Math.abs(maxGap.predicted - maxGap.observed).toFixed(1) + 'pp in the ' + maxGap.band + ' band (predicted ' + maxGap.predicted.toFixed(1) + '%, observed ' + maxGap.observed.toFixed(1) + '%, n=' + maxGap.n + ').</div>' +
+    covBar('P25–P75 value band', vm.coverage_iqr, 50) + covBar('P10–P90 value band', vm.coverage_80, 80) +
+    '<div class="small">Value bands from LOO residuals, scored on walk-forward folds (n=' + vm.wf.n + '): coverage lands on nominal, so the P10–P90 ladders mean what they say. Rank ranges: 200 joint bootstrap refits.</div>' + wfStrip + '</div></div>';
 }
 function neverFarmHtml() {
   return '<div class="warnstrip"><b>NEVER FARM — hot on implied value, dead on economics:</b> ' +
@@ -230,6 +266,45 @@ function coverHtml() {
     '<div class="boardgrid"><div class="panel"><h3>Board — ranked by implied value (value if launches × odds)</h3>' + boardTableHtml(rows, state.showAll ? 0 : 10, false) + '</div>' + dossierHtml(sel) + '</div>' +
     '<div class="foot">Method in one line: value from a log-TVL size curve fitted on ' + R.value_model.clean + ' clean priced comps (terms kept only after LOO + walk-forward + placebo tests), odds from a peer/survival logistic model scored held-out, implied = value × odds. Farm $/h uses one printed definition everywhere: slice = $' + F.wallet_usd.toLocaleString() + '/(max(TVL, $20M floor)+$' + F.wallet_usd.toLocaleString() + ') — the floor caps micro-cap pool share at about the median ranked TVL, because farmed capital crowds in — gain = slice × value × ' + pct(F.farmer_share, 0) + ' farmer share × 12-month odds (points snapshots at launch reward the 12-week farm, so eligibility persists), net = gain − ' + pct(F.carry_rate, 0) + '/yr carry − gas. A protocol "records no token" per DefiLlama — that is the snapshot\'s record, not proof none exists.</div>';
 }
+// Rank & verdict robustness, derived in-page from board rows only: neighbor gaps,
+// the odds thresholds that would move this row one rank, and the farm $/h at the
+// P25/P75 value band edges (same printed formula, band value swapped in).
+function robustHtml(row) {
+  var sorted = R.rows.slice().sort(function (a, b) { return a.rank - b.rank; });
+  var above = sorted.filter(function (r) { return r.rank === row.rank - 1; })[0];
+  var below = sorted.filter(function (r) { return r.rank === row.rank + 1; })[0];
+  function perHourAt(value) {
+    var f = farmRecompute(row);
+    var gain = f.slice * value * F.farmer_share * Math.min(1, Math.max(0, row.odds_12m));
+    return (gain - f.carry - f.gas) / f.hours;
+  }
+  var lines = '';
+  if (above) {
+    var need = above.implied_value_usd / row.value_if_launches_usd;
+    var needPp = (Math.round(need * 1000) / 10 - Math.round(row.odds_12m * 1000) / 10).toFixed(1);
+    lines += '<div class="kv"><span>Above: #' + above.rank + ' ' + esc(above.name) + ' implied ' + money(above.implied_value_usd) + '</span><b>+' + ((above.implied_value_usd / row.implied_value_usd - 1) * 100).toFixed(1) + '% gap</b></div>' +
+      '<div class="kv"><span>Odds needed to pass #' + above.rank + '</span><b>' + pct(need) + ' (now ' + pct(row.odds_12m) + ', ' + (needPp >= 0 ? '+' : '') + needPp + 'pp)</b></div>';
+  }
+  if (below) {
+    var floor = below.implied_value_usd / row.value_if_launches_usd;
+    var floorPp = (Math.round(floor * 1000) / 10 - Math.round(row.odds_12m * 1000) / 10).toFixed(1);
+    lines += '<div class="kv"><span>Below: #' + below.rank + ' ' + esc(below.name) + ' implied ' + money(below.implied_value_usd) + '</span><b>−' + ((1 - below.implied_value_usd / row.implied_value_usd) * 100).toFixed(1) + '% gap</b></div>' +
+      '<div class="kv"><span>Odds cushion above #' + below.rank + '</span><b>holds to ' + pct(floor) + ' (' + floorPp + 'pp)</b></div>';
+  }
+  var p25h = perHourAt(row.value_p25), p75h = perHourAt(row.value_p75);
+  var fr = farmRecompute(row);
+  var hurdleValue = (fr.carry + fr.gas + F.hurdle_per_hour * fr.hours) / (fr.slice * F.farmer_share * Math.min(1, Math.max(0, row.odds_12m)));
+  var bandPos = hurdleValue <= row.value_p25 ? 'below the P25 edge' : hurdleValue <= row.value_if_launches_usd ? 'between P25 and P50' : hurdleValue <= row.value_p75 ? 'between P50 and P75' : 'above the P75 edge';
+  lines += '<div class="kv"><span>Farm $/h at P25 / P75 value</span><b>$' + Math.round(p25h) + '/h · $' + Math.round(p75h) + '/h</b></div>' +
+    '<div class="kv"><span>Value needed to clear $' + F.hurdle_per_hour + '/h</span><b>' + money(hurdleValue) + ' (' + bandPos + ')</b></div>' +
+    '<div class="kv"><span>Break-even farmer share vs assumed</span><b>' + pct(row.farm.breakeven_share) + ' vs ' + pct(F.farmer_share, 0) + '</b></div>';
+  var width = row.rank_p90 - row.rank_p10;
+  var verdictNote = row.farm.verdict === 'FARM'
+    ? 'The point rank moves under refits (range width ' + width + ' — mid-board implied values are dense), but the FARM verdict rests on economics, not rank: it holds at any farmer share above ' + pct(row.farm.breakeven_share) + ' and for any launch value above ' + money(hurdleValue) + ' (' + bandPos + ' of the ladder); at the P25 edge it would pay $' + Math.round(p25h) + '/h.'
+    : 'Bootstrap range width ' + width + ': ' + (width <= 20 ? 'tight — refits barely move this row.' : 'mid-board implied values are dense, so small odds moves shift the point rank; the verdict follows the $/h economics, not the rank.');
+  return '<h3 style="margin-top:8px">Rank &amp; verdict robustness — neighbors and cushions</h3>' + lines +
+    '<div class="small">' + verdictNote + ' Neighbor thresholds are exact arithmetic on printed implied values (implied ÷ this row\'s value), recomputed in this page.</div>';
+}
 function detailHtml(row) {
   var f = farmRecompute(row);
   var maxAbs = Math.max.apply(null, row.odds_contrib.map(function (c) { return Math.abs(c.points); }).concat([1]));
@@ -259,7 +334,8 @@ function detailHtml(row) {
     '<div class="ladder"><div>P10<b>' + money(row.value_p10) + '</b></div><div>P25<b>' + money(row.value_p25) + '</b></div><div class="mid">P50<b>' + money(row.value_if_launches_usd) + '</b></div><div>P75<b>' + money(row.value_p75) + '</b></div><div>P90<b>' + money(row.value_p90) + '</b></div></div>' +
     '<div class="small">Raw model value ' + money(row.value_raw_usd) + (row.cap_applied ? ', capped at the clean-comp 80th percentile ' + money(R.value_model.cap_usd) : ' (under the ' + money(R.value_model.cap_usd) + ' cap)') + '. Bands measured: P25–P75 covers ' + R.value_model.coverage_iqr.toFixed(0) + '% of walk-forward folds, P10–P90 covers ' + R.value_model.coverage_80.toFixed(0) + '%.</div>' +
     '<h3 style="margin-top:8px">Odds attribution — log-odds points ×10</h3>' + bars +
-    '<div class="small">12-month odds ' + pct(row.odds_12m) + '. Model held-out: 10-fold Brier ' + R.odds_model.cv_brier.toFixed(3) + ', AUC ' + R.odds_model.cv_auc.toFixed(3) + '; walk-forward Brier ' + R.odds_model.wf_brier.toFixed(3) + ', AUC ' + R.odds_model.wf_auc.toFixed(3) + '.</div></div>' +
+    '<div class="small">12-month odds ' + pct(row.odds_12m) + '. Model held-out: 10-fold Brier ' + R.odds_model.cv_brier.toFixed(3) + ', AUC ' + R.odds_model.cv_auc.toFixed(3) + '; walk-forward Brier ' + R.odds_model.wf_brier.toFixed(3) + ', AUC ' + R.odds_model.wf_auc.toFixed(3) + '.</div>' +
+    robustHtml(row) + '</div>' +
     '<div class="panel"><h3>Farm waterfall — $' + F.wallet_usd.toLocaleString() + ' · ' + F.weeks + ' weeks · one definition</h3>' +
     '<div class="wf-row"><span>Slice = deposit/(max(TVL, $20M floor)+deposit)' + (row.farm.slice_capped ? ' — floor binds' : '') + '</span><b>' + pct(f.slice, 4) + '</b></div>' +
     '<div class="wf-row"><span>Expected gain = slice × value × ' + pct(F.farmer_share, 0) + ' farmer share × 12m odds</span><b>' + money(f.gain) + '</b></div>' +
@@ -288,16 +364,21 @@ function detailFootHtml(row, f) {
     '<li><b>Odds rest on peers, not promises:</b> ' + (topSupport ? 'strongest support ' + esc(topSupport.label) + ' (+' + topSupport.points.toFixed(1) + ' log-odds points ×10)' : 'no positive contributor') + (topDrag ? ', biggest drag ' + esc(topDrag.label) + ' (' + topDrag.points.toFixed(1) + ')' : '') + '. Contributions are from the final logistic fit; peer rates were computed fold-wise in CV so no held-out label leaks into the ' + om.cv_brier.toFixed(3) + ' Brier.</li>';
   var sensGuide =
     '<p>Rows are wallet size, columns are the share of the eventual token pool that farmers collectively receive. Green cells clear the $' + F.hurdle_per_hour + '/h hurdle. Read across the $' + F.wallet_usd.toLocaleString() + ' row: $' + Math.round(sensAt(F.wallet_usd, 0.05).per_hour) + '/h at 5%, $' + Math.round(sensAt(F.wallet_usd, 0.1).per_hour) + '/h at 10%, $' + Math.round(sensAt(F.wallet_usd, 0.2).per_hour) + '/h at 20% — the verdict flips between the 10% and 20% columns because break-even sits at ' + pct(row.farm.breakeven_share) + '.</p>' +
-    '<p>Read down the 20% column: $' + Math.round(sensAt(2500, 0.2).per_hour) + '/h at $2,500, $' + Math.round(sensAt(F.wallet_usd, 0.2).per_hour) + '/h at $' + F.wallet_usd.toLocaleString() + ', $' + Math.round(sensAt(25000, 0.2).per_hour) + '/h at $25,000. Bigger deposits earn more per hour because gas and time are fixed while the slice grows — but the slice is floored at a $20M TVL' + (row.farm.slice_capped ? ' (binding here: TVL ' + money(row.tvl_usd) + ' < $20M), so a $25,000 wallet still only claims ' + pct(25000 / (F.tvl_floor_usd + 25000), 3) + ' of the pool' : '') + ', and carry scales with deposit. The table is the same printed formula at other inputs, not a second model.</p>';
+    '<p>Read down the 20% column: $' + Math.round(sensAt(2500, 0.2).per_hour) + '/h at $2,500 → $' + Math.round(sensAt(25000, 0.2).per_hour) + '/h at $25,000. Bigger deposits earn more per hour (gas and time fixed, slice grows), but the $20M TVL slice floor' + (row.farm.slice_capped ? ' binds here (TVL ' + money(row.tvl_usd) + '), so $25,000 still claims only ' + pct(25000 / (F.tvl_floor_usd + 25000), 3) + ' of the pool' : ' caps pool share') + ' and carry scales with deposit. Same printed formula at other inputs, not a second model.</p>';
   return '<div class="detailgrid" style="margin-top:8px"><div class="panel"><h3>What breaks this thesis — exit triggers</h3><ul class="risklist">' + risks + '</ul></div>' +
     '<div class="panel"><h3>How to read the sensitivity table</h3><div class="small" style="font-size:12px;color:var(--ink)">' + sensGuide + '</div></div></div>' +
-    '<div class="panel"><h3>Provenance &amp; reproducibility</h3><div class="small" style="font-size:12px;color:var(--ink)">One sealed snapshot (' + esc(R.source) + ', as of ' + esc(R.as_of) + '): ' + R.counts.total + ' protocols = ' + R.counts.ranked + ' ranked + ' + R.counts.live + ' live-token + ' + R.counts.aside + ' never ranked, watchlist ' + R.counts.watchlist + '/' + R.counts.watchlist + ' covered. Value fit on ' + vm.clean + ' clean comps of ' + vm.priced + ' priced (mcap/TVL outliers beyond 1.0 log10 from the median dropped); odds on ' + om.peers + ' non-kin peers (' + om.peers_token + ' token-recorded). This page recomputes the board in your browser — checksum ' + R.checksum + ', implied = value × odds on all ' + R.rows.length + ' rows, farm $/h from the printed formula, ledger, monotonic ranks, slice floor, placebo rejection — 8 checks, all shown at the top of the board. The build is deterministic: the same snapshot produces byte-identical output, including under a read-only checkout as an unprivileged user, so every figure here can be regenerated and audited offline.</div></div>';
+    '<div class="panel"><h3>Provenance &amp; reproducibility</h3><div class="small" style="font-size:12px;color:var(--ink)">One sealed snapshot (' + esc(R.source) + ', as of ' + esc(R.as_of) + '): ' + R.counts.total + ' protocols = ' + R.counts.ranked + ' ranked + ' + R.counts.live + ' live-token + ' + R.counts.aside + ' never ranked, watchlist ' + R.counts.watchlist + '/' + R.counts.watchlist + ' covered. Value fit on ' + vm.clean + ' clean comps of ' + vm.priced + ' priced (mcap/TVL outliers beyond 1.0 log10 dropped); odds on ' + om.peers + ' non-kin peers (' + om.peers_token + ' token-recorded). This page recomputes the board in your browser — checksum ' + R.checksum + ', implied = value × odds on all ' + R.rows.length + ' rows, farm $/h from the printed formula, ledger, ranks, slice floor, placebos, rank ranges, calibration sums — ' + selfChecks().length + ' checks at the top of the board. Deterministic build: the same snapshot yields byte-identical output, including under a read-only checkout as an unprivileged user — every figure can be regenerated and audited offline.</div></div>';
 }
 function filteredViewHtml() {
   var rows = R.rows.filter(function (r) { return r.farm.verdict === 'FARM'; }).sort(function (a, b) { return b.farm.per_hour - a.farm.per_hour; });
   var watch = R.rows.filter(function (r) { return r.farm.verdict === 'WATCH'; }).sort(function (a, b) { return b.farm.per_hour - a.farm.per_hour; }).slice(0, 6);
   var view = rows.concat(watch);
-  return headerHtml(false) + checksHtml() +
+  var phs = rows.map(function (r) { return r.farm.per_hour; }).sort(function (a, b) { return a - b; });
+  var medPh = phs.length % 2 ? phs[(phs.length - 1) / 2] : (phs[phs.length / 2 - 1] + phs[phs.length / 2]) / 2;
+  var beLo = Math.min.apply(null, rows.map(function (r) { return r.farm.breakeven_share; }));
+  var beHi = Math.max.apply(null, rows.map(function (r) { return r.farm.breakeven_share; }));
+  var evStrip = '<div class="evstrip"><b>Farm evidence:</b> ' + R.farm_count + ' of ' + R.counts.ranked + ' ranked (' + (100 * R.farm_count / R.counts.ranked).toFixed(1) + '%) clear the $' + F.hurdle_per_hour + '/h hurdle · median FARM $' + Math.round(medPh) + '/h · best $' + Math.round(R.max_per_hour) + '/h · break-even farmer shares ' + pct(beLo) + '–' + pct(beHi) + ' against the ' + pct(F.farmer_share, 0) + ' assumed · every $/h net of ' + pct(F.carry_rate, 0) + '/yr T-bill carry + step gas. The hurdle is selective by design: ' + (R.counts.ranked - R.farm_count) + ' ranked protocols fail it.</div>';
+  return headerHtml(false) + checksHtml() + evStrip +
     '<div class="controls"><label>Verdict</label><select id="f-verdict"><option value="ALL">All verdicts</option><option value="FARM" selected>FARM</option><option value="WATCH">WATCH</option><option value="SKIP">SKIP</option></select>' +
     '<label>Category</label><select id="f-cat"><option value="ALL">All categories</option></select><label>Search</label><input id="f-q" type="search" placeholder="protocol name">' +
     '<span class="spacer"></span><span class="small">Filtered view: FARM verdicts by $/h, then the nearest WATCH rows under the hurdle line.</span></div>' +

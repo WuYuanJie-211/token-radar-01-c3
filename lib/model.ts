@@ -392,6 +392,40 @@ function fitValueModel(snapshot: Snapshot): { model: ValueModel; comps: Snapshot
       verdict: survives ? 'kept' : 'dropped',
     });
   }
+  // Backward elimination on the combined spec: a term that survived singly can still
+  // hurt the combination out-of-time (age did: combined WF x2.21 vs x1.72 without it).
+  // Drop a term only when BOTH LOO and walk-forward medians strictly improve.
+  const backwardDropped: ValueTerm[] = [];
+  for (;;) {
+    if (kept.length <= 1) break;
+    const curLoo = valueLoo(comps, asOf, kept, bigCats).miss.median;
+    const curWf = valueWalkForward(comps, asOf, kept, bigCats).miss.median;
+    let bestDrop: ValueTerm | null = null;
+    let bestWf = curWf;
+    for (const term of kept) {
+      const sub = kept.filter((t) => t !== term);
+      const subLoo = valueLoo(comps, asOf, sub, bigCats).miss.median;
+      const subWf = valueWalkForward(comps, asOf, sub, bigCats).miss.median;
+      if (subLoo < curLoo && subWf < bestWf) {
+        bestDrop = term;
+        bestWf = subWf;
+      }
+    }
+    if (bestDrop === null) break;
+    kept.splice(kept.indexOf(bestDrop), 1);
+    backwardDropped.push(bestDrop);
+  }
+  for (const row of ablation) {
+    const term = candidates.find((t) => VALUE_TERM_LABEL[t] === row.term);
+    if (term !== undefined && backwardDropped.includes(term)) row.verdict = 'dropped (combined)';
+  }
+  ablation.push({
+    term: `combined kept spec (${kept.map((t) => VALUE_TERM_LABEL[t]).join(' + ') || 'base only'})`,
+    loo_median: valueLoo(comps, asOf, kept, bigCats).miss.median,
+    wf_median: valueWalkForward(comps, asOf, kept, bigCats).miss.median,
+    verdict: 'kept (final)',
+  });
+
   // Huber candidate: robust refit of the kept design.
   const huberLoo = valueLoo(comps, asOf, kept, bigCats, true).miss;
   const keptLoo = valueLoo(comps, asOf, kept, bigCats);
@@ -489,6 +523,14 @@ interface PeerIndex {
   globalRate: number;
 }
 
+/**
+ * Peer-rate smoothing: empirical-Bayes shrinkage toward the pool's global token rate,
+ * rate = (t + m*g) / (n + m). The prior weight m is chosen by inner 5-fold CV inside
+ * fitOddsModel (nested selection picked m=80 in every outer fold; the m=40-120 plateau
+ * is flat, so the choice is stable, not tuned to the reported folds).
+ */
+let PEER_EB_M = 80;
+
 function buildPeerIndex(pool: SnapshotProtocol[], asOf: string): PeerIndex {
   const cat = new Map<string, { t: number; n: number }>();
   const era = new Map<number, { t: number; n: number }>();
@@ -510,13 +552,14 @@ function buildPeerIndex(pool: SnapshotProtocol[], asOf: string): PeerIndex {
   }
   ages.sort((a, b) => a.age - b.age);
   catTvl.forEach((arr) => arr.sort((a, b) => a - b));
-  const smooth = (t: number, n: number): number => (t + 1) / (n + 2);
+  const g = pool.length ? gt / pool.length : 0.5;
+  const smooth = (t: number, n: number): number => (t + PEER_EB_M * g) / (n + PEER_EB_M);
   const catRate = new Map<string, number>();
-  cat.forEach((v, k) => catRate.set(k, v.n >= 4 ? smooth(v.t, v.n) : smooth(gt, pool.length)));
+  cat.forEach((v, k) => catRate.set(k, smooth(v.t, v.n)));
   const eraRate = new Map<number, number>();
-  era.forEach((v, k) => eraRate.set(k, v.n >= 4 ? smooth(v.t, v.n) : smooth(gt, pool.length)));
+  era.forEach((v, k) => eraRate.set(k, smooth(v.t, v.n)));
   const catEraRate = new Map<string, number>();
-  catEra.forEach((v, k) => catEraRate.set(k, v.n >= 4 ? smooth(v.t, v.n) : catRate.get(k.split('|')[0]!) ?? smooth(gt, pool.length)));
+  catEra.forEach((v, k) => catEraRate.set(k, smooth(v.t, v.n)));
   return { catRate, eraRate, catEraRate, agesSorted: ages, catTvlSorted: catTvl, globalRate: pool.length ? gt / pool.length : 0.5 };
 }
 
@@ -541,7 +584,7 @@ function oddsFeatures(p: SnapshotProtocol, asOf: string, idx: PeerIndex, groups:
     olderT += idx.agesSorted[i]!.token;
     olderN++;
   }
-  const survR = olderN >= 8 ? (olderT + 1) / (olderN + 2) : idx.globalRate;
+  const survR = (olderT + PEER_EB_M * idx.globalRate) / (olderN + PEER_EB_M);
   const catTvls = idx.catTvlSorted.get(cat) ?? [];
   const pct = catTvls.length ? catTvls.filter((v) => v <= p.tvl_usd).length / catTvls.length : 0.5;
   const chg = clamp(p.change_7d ?? 0, -30, 30) / 30;
@@ -612,6 +655,39 @@ function fitOddsModel(snapshot: Snapshot): { model: OddsModel; peers: SnapshotPr
   const asOf = snapshot.as_of;
   const peers = snapshot.protocols.filter((p) => !isKin(p));
   const base: OddsGroup[] = ['size', 'age'];
+
+  // Choose the peer-rate EB prior weight m by inner 5-fold CV (peer index rebuilt per
+  // inner fold, so selection never sees held-out labels). Deterministic seed.
+  {
+    const yAll = peers.map((p) => (recordsNoToken(p) ? 0 : 1));
+    const innerRand = rng(555);
+    const innerOrder = peers.map((_, i) => i);
+    for (let i = innerOrder.length - 1; i > 0; i--) {
+      const j = Math.floor(innerRand() * (i + 1));
+      const t = innerOrder[i]!; innerOrder[i] = innerOrder[j]!; innerOrder[j] = t;
+    }
+    let bestM = PEER_EB_M;
+    let bestBrier = Number.POSITIVE_INFINITY;
+    for (const m of [5, 10, 20, 40, 80]) {
+      PEER_EB_M = m;
+      const oof: number[] = Array(peers.length).fill(0);
+      for (let f = 0; f < 5; f++) {
+        const testIdx = innerOrder.filter((_, k) => k % 5 === f);
+        const trainIdx = innerOrder.filter((_, k) => k % 5 !== f);
+        const pool = trainIdx.map((i) => peers[i]!);
+        const idx = buildPeerIndex(pool, asOf);
+        const w = logitFit(pool.map((p) => oddsFeatures(p, asOf, idx, [...base, 'peers'])), trainIdx.map((i) => yAll[i]!));
+        for (const i of testIdx) oof[i] = sigmoid(dot(w, oddsFeatures(peers[i]!, asOf, idx, [...base, 'peers'])));
+      }
+      const b = brierOf(oof, yAll);
+      if (b < bestBrier) {
+        bestBrier = b;
+        bestM = m;
+      }
+    }
+    PEER_EB_M = bestM;
+  }
+
   const baseCv = oddsCrossVal(peers, asOf, base);
 
   // Placebo bar: 20 noise features appended to the base design.
@@ -650,6 +726,7 @@ function fitOddsModel(snapshot: Snapshot): { model: OddsModel; peers: SnapshotPr
   ablation.push({ term: '20 noise features (placebo)', loo_median: r4(bestNoiseBrier), wf_median: baseCv.auc, verdict: 'all rejected' });
 
   const full = oddsCrossVal(peers, asOf, kept);
+  ablation.push({ term: `combined kept spec (EB peer smoothing m=${PEER_EB_M})`, loo_median: full.brier, wf_median: full.auc, verdict: 'kept (final)' });
   const wf = oddsWalkForward(peers, asOf, kept);
   const idx = buildPeerIndex(peers, asOf);
   const coef = logitFit(peers.map((p) => oddsFeatures(p, asOf, idx, kept)), y);

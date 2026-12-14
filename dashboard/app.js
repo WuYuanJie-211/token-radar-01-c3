@@ -76,11 +76,15 @@ function headerHtml(compact) {
 }
 function kpiHtml() {
   var vm = R.value_model, om = R.odds_model;
+  // Headline LOO/WF are the shipped model's: when the Huber refit ships, its LOO
+  // is the headline and the OLS combined LOO stays in the table as reference.
+  var huberRow = vm.ablation.filter(function (a) { return a.term.indexOf('Huber') === 0; })[0];
+  var shippedLoo = vm.robust && huberRow ? huberRow.loo_median : vm.loo.median;
   var k = [
     ['Ranked pre-token', R.counts.ranked, 'of ' + R.counts.total + ' protocols · watchlist ' + R.counts.watchlist + '/' + R.counts.watchlist],
     ['Odds Brier (10-fold)', om.cv_brier.toFixed(3), 'held-out · WF ' + om.wf_brier.toFixed(3)],
     ['Odds AUC (10-fold)', om.cv_auc.toFixed(3), 'held-out · WF ' + om.wf_auc.toFixed(3)],
-    ['Value WF miss', '×' + vm.wf.median.toFixed(2), 'median · mean ×' + vm.wf.mean.toFixed(2) + ' · LOO ×' + vm.loo.median.toFixed(2)],
+    ['Value WF miss', '×' + vm.wf.median.toFixed(2), 'median · mean ×' + vm.wf.mean.toFixed(2) + ' · LOO ×' + shippedLoo.toFixed(2)],
     ['FARM verdicts', R.farm_count, 'of ' + R.counts.ranked + ' ranked clear $' + F.hurdle_per_hour + '/h'],
     ['Best farm $/h', '$' + Math.round(R.max_per_hour), 'net of carry + gas, $' + F.wallet_usd.toLocaleString() + ' wallet']
   ];
@@ -127,9 +131,10 @@ function ablationHtml() {
   var combRow = vm.ablation.filter(function (a) { return a.term.indexOf('combined kept spec') === 0; })[0];
   var huberRow = vm.ablation.filter(function (a) { return a.term.indexOf('Huber') === 0; })[0];
   var valueNote = 'Each row = base + that block alone. Combined spec by backward elimination (a term drops only when LOO and WF both improve)' +
-    (combRow ? ': OLS combined LOO ×' + combRow.loo_median.toFixed(2) + ' / WF ×' + combRow.wf_median.toFixed(2) : '') +
-    (vm.robust && huberRow ? '; shipped coefficients are the Huber refit of that spec (LOO ×' + huberRow.loo_median.toFixed(2) + ' / WF ×' + huberRow.wf_median.toFixed(2) + '), headline WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), headline LOO ×' + vm.loo.median.toFixed(2) + ' is the OLS combined spec' : '; final WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), LOO ×' + vm.loo.median.toFixed(2)) +
-    '. Cap ' + money(vm.cap_usd) + ' = 80th pct of clean comps. Coefs (200 bootstrap refits): ' + coef + '.';
+    (combRow ? ': OLS combined LOO ×' + combRow.loo_median.toFixed(2) + ' / WF ×' + combRow.wf_median.toFixed(2) + ' (reference row)' : '') +
+    (vm.robust && huberRow ? '; shipped coefficients are the Huber refit of that spec — headline WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), headline LOO ×' + huberRow.loo_median.toFixed(2) : '; final WF median ×' + vm.wf.median.toFixed(2) + ' (mean ×' + vm.wf.mean.toFixed(2) + '), LOO ×' + vm.loo.median.toFixed(2)) +
+    '. Age dropped by backward elimination on LOO+WF jointly; reported WF is post-selection, not untouched out-of-sample.' +
+    ' Cap ' + money(vm.cap_usd) + ' = 80th pct of clean comps. Coefs (200 bootstrap refits): ' + coef + '.';
   return '<div class="cols3">' +
     '<div class="panel"><h3>Value model ablation — single-block add-ons to log10 TVL base (LOO / walk-forward)</h3><table><tr><th>Term</th><th>LOO</th><th>WF</th><th>Verdict</th></tr>' +
     rows(vm.ablation, function (v) { return '×' + v.toFixed(2); }, vm.robust) + '</table>' +

@@ -142,7 +142,7 @@ function ablationHtml() {
     '<line x1="' + cx(0) + '" y1="' + cy(0) + '" x2="' + cx(100) + '" y2="' + cy(100) + '" class="diag"/>' +
     [0, 50, 100].map(function (t) {
       return '<text x="' + cx(t) + '" y="' + (PH - 3) + '" class="ax" text-anchor="middle">' + t + '</text>' +
-        '<text x="' + (PX - 3) + '" y="' + (Number(cy(t)) + 3) + '" class="ax" text-anchor="end">' + t + '</text>';
+        (t < 100 ? '<text x="' + (PX - 3) + '" y="' + (Number(cy(t)) + 3) + '" class="ax" text-anchor="end">' + t + '</text>' : '');
     }).join('') +
     om.calibration.map(function (c) {
       var r = (2.6 + Math.sqrt(c.n) / 3.2).toFixed(1);
